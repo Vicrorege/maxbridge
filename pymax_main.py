@@ -15,18 +15,16 @@ from aiogram import Bot, Dispatcher, F, types
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.exceptions import TelegramBadRequest
 from dotenv import load_dotenv
-from pymax import MaxClient, Message, Opcode
+from pymax import ExtraConfig, Message, QrAuthFlow, WebClient
 from pymax.files import File, Photo, Video
-from pymax.formatter import ColoredFormatter
-from pymax.payloads import UserAgentPayload
-from pymax.types import (
-    AudioAttach,
-    ContactAttach,
-    ControlAttach,
-    FileAttach,
-    PhotoAttach,
-    StickerAttach,
-    VideoAttach,
+from pymax.types.domain.attachments import (
+    AudioAttachment as AudioAttach,
+    ContactAttachment as ContactAttach,
+    ControlAttachment as ControlAttach,
+    FileAttachment as FileAttach,
+    PhotoAttachment as PhotoAttach,
+    StickerAttachment as StickerAttach,
+    VideoAttachment as VideoAttach,
 )
 
 load_dotenv(override=True)
@@ -37,17 +35,9 @@ root_logger.handlers.clear()
 root_handler = logging.StreamHandler()
 
 
-class BridgeFormatter(ColoredFormatter):
-    """ColoredFormatter из pymax отбрасывает traceback — возвращаем его."""
-
-    def format(self, record: logging.LogRecord) -> str:
-        message = super().format(record)
-        if record.exc_info:
-            return f"{message}\n{self.formatException(record.exc_info)}"
-        return message
-
-
-root_handler.setFormatter(BridgeFormatter())
+root_handler.setFormatter(
+    logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s", datefmt="%H:%M:%S")
+)
 root_logger.addHandler(root_handler)
 logger = logging.getLogger("maxbridge")
 
@@ -65,6 +55,7 @@ DOWNLOAD_HEADERS = {
 PHONE = os.getenv("PHONE")
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 TELEGRAM_PROXY = os.getenv("TELEGRAM_PROXY") or None
+MAX_PROXY = os.getenv("MAX_PROXY") or None
 FORWARD_TG_TO_MAX = os.getenv("FORWARD_TG_TO_MAX", "false").lower() in ("true", "1", "yes")
 
 # Пути к файлам персистентности в кэше
@@ -253,7 +244,7 @@ CHAT_TITLE_CACHE: dict[int, str] = {}
 KNOWN_CHATS: dict[int, dict[str, Any]] = {}
 
 
-class BridgeMaxClient(MaxClient):
+class BridgeMaxClient(WebClient):
     # MAX closes the WebSocket when the request sequence grows past the
     # positive signed 16-bit range.  PyMax 1.x never wraps this counter, so a
     # long-running bridge eventually gets stuck reconnecting with seq > 32767.
@@ -277,7 +268,7 @@ class BridgeMaxClient(MaxClient):
 
     def _make_message(
         self,
-        opcode: Opcode,
+        opcode: Any,
         payload: dict[str, Any],
         cmd: int = 0,
     ) -> dict[str, Any]:
@@ -286,23 +277,11 @@ class BridgeMaxClient(MaxClient):
             self._seq = 0
         return super()._make_message(opcode, payload, cmd)
 
-    async def connect(self, user_agent: UserAgentPayload | None = None) -> dict[str, Any] | None:
-        retry_delay = 1.0
-        while not self._stop_event.is_set():
-            try:
-                # Sequence numbers are scoped to a WebSocket connection.
-                self._seq = 0
-                return await super().connect(user_agent)
-            except Exception as e:
-                logger.warning(
-                    "Ошибка подключения/handshake к MAX WebSocket (%s). Повтор через %.1f сек...",
-                    e,
-                    retry_delay,
-                )
-                await self._cleanup_client()
-                await asyncio.sleep(retry_delay)
-                retry_delay = min(retry_delay * 1.5, 30.0)
-        return None
+    async def connect(self, user_agent: Any = None) -> None:
+        # PyMax 2.x uses the current binary WebSocket endpoint and handles
+        # reconnects itself.  The optional argument is retained for compatibility
+        # with the old bridge code only.
+        await super().connect()
 
     def _print_qr(self, qr_link: str) -> None:
         try:
@@ -394,7 +373,7 @@ class BridgeMaxClient(MaxClient):
             except Exception as error:
                 logger.error("Не удалось отправить алерт о сессии в Telegram: %s", error)
 
-    async def _sync(self, user_agent: UserAgentPayload | None = None) -> None:
+    async def _sync(self, user_agent: Any = None) -> None:
         try:
             await super()._sync(user_agent)
             self.qr_attempts = 0
@@ -535,23 +514,54 @@ class BridgeMaxClient(MaxClient):
             return token
 
 
-MAX_HEADERS = UserAgentPayload(
-    device_type="WEB",
-    device_name="Chrome",
-    os_version="macOS 10.15.7",
-    header_user_agent=MAX_USER_AGENT,
-    screen="1440x900 1.0x",
-    timezone="Europe/Moscow",
-)
+class TelegramQrHandler:
+    async def show_qr(self, qr_url: str) -> None:
+        await client.send_qr_to_telegram(qr_url)
 
+
+class TelegramPasswordProvider:
+    async def get_password(self, hint: str | None = None) -> str:
+        global PASSWORD_FUTURE
+
+        if MAX_PASSWORD_ENV:
+            logger.info("Используем 2FA-пароль MAX из переменной окружения")
+            return MAX_PASSWORD_ENV
+
+        target_chats = set(ADMIN_IDS)
+        prompt_text = (
+            "🔐 <b>QR-код подтверждён.</b> MAX запросил облачный пароль.\n\n"
+            f"Подсказка: <code>{hint or 'нет'}</code>\n"
+            "Отправьте боту в ЛС: <code>/password ваш_пароль</code>"
+        )
+        for cid in target_chats:
+            try:
+                await telegram_bot.send_message(chat_id=cid, text=prompt_text, parse_mode="HTML")
+            except Exception as error:
+                logger.warning("Не удалось запросить 2FA-пароль в Telegram: %s", error)
+
+        loop = asyncio.get_running_loop()
+        PASSWORD_FUTURE = loop.create_future()
+        try:
+            return await PASSWORD_FUTURE
+        finally:
+            PASSWORD_FUTURE = None
+
+
+qr_handler = TelegramQrHandler()
+password_provider = TelegramPasswordProvider()
 client = BridgeMaxClient(
-    phone=PHONE,
+    session_name="session-v2.db",
     work_dir="cache",
-    headers=MAX_HEADERS,
-    reconnect=True,
-    proxy=None,
+    extra_config=ExtraConfig(
+        proxy=MAX_PROXY,
+        reconnect=True,
+        reconnect_delay=3.0,
+        relogin=True,
+        password_max_attempts=3,
+        log_level="INFO",
+    ),
+    auth_flow=QrAuthFlow(qr_handler, password_provider),
 )
-client.logger.propagate = False
 telegram_session = AiohttpSession(proxy=TELEGRAM_PROXY) if TELEGRAM_PROXY else AiohttpSession()
 telegram_bot = Bot(token=BOT_TOKEN, session=telegram_session)
 dp = Dispatcher()
@@ -560,6 +570,11 @@ if TELEGRAM_PROXY:
     logger.info("Telegram traffic via proxy: %s", telegram_proxy_for_log(TELEGRAM_PROXY))
 else:
     logger.info("Telegram traffic: direct (TELEGRAM_PROXY not set)")
+
+if MAX_PROXY:
+    logger.info("MAX traffic via proxy: %s", telegram_proxy_for_log(MAX_PROXY))
+else:
+    logger.info("MAX traffic: direct via api.oneme.ru")
 
 logger.info("Forwarding TG -> MAX is strictly %s", "ENABLED" if FORWARD_TG_TO_MAX else "DISABLED")
 if CURRENT_COMMON_TG_CHAT:
@@ -662,7 +677,7 @@ async def get_chat_title(chat_id: int, sender_id: int | None = None) -> str:
                     for p_id_str in d.participants.keys():
                         try:
                             p_id = int(p_id_str)
-                            if client.me and p_id != client.me.id:
+                            if client.me and p_id != client.me.contact.id:
                                 other_user_id = p_id
                                 break
                         except (ValueError, TypeError):
@@ -1187,32 +1202,32 @@ async def send_max_document_media_group(
     return sent_messages
 
 
-@client.on_start
-async def handle_max_start() -> None:
+@client.on_start()
+async def handle_max_start(max_client: BridgeMaxClient) -> None:
     logger.info("MAX клиент успешно запущен и авторизован.")
-    for c in getattr(client, "chats", []):
+    for c in max_client.chats or []:
         if getattr(c, "id", None) and getattr(c, "title", None):
             CHAT_TITLE_CACHE[c.id] = c.title.strip()
             KNOWN_CHATS[c.id] = {"title": c.title.strip(), "id": c.id}
     logger.info("Кэш чатов инициализирован: %d групп", len(KNOWN_CHATS))
 
 
-@client.on_chat_update
-async def handle_chat_update(chat: Any) -> None:
+@client.on_chat_update()
+async def handle_chat_update(chat: Any, max_client: BridgeMaxClient) -> None:
     if getattr(chat, "id", None) and getattr(chat, "title", None):
         CHAT_TITLE_CACHE[chat.id] = chat.title.strip()
         KNOWN_CHATS[chat.id] = {"title": chat.title.strip(), "id": chat.id}
 
 
 @client.on_message()
-async def handle_max_message(message: Message) -> None:
+async def handle_max_message(message: Message, max_client: BridgeMaxClient) -> None:
     try:
         incoming_chat_id = message.chat_id
         if incoming_chat_id is None:
             return
 
         # Игнорируем собственные сообщения, отправленные аккаунтом
-        if client.me and message.sender == client.me.id:
+        if client.me and message.sender == client.me.contact.id:
             logger.debug("Skip own outgoing MAX message: id=%s", message.id)
             return
 
@@ -1429,6 +1444,33 @@ async def handle_my_chat_member(update: types.ChatMemberUpdated) -> None:
             logger.warning("Не удалось отправить приветствие в привязанный чат: %s", error)
 
 
+def max_has_session() -> bool:
+    try:
+        return client._app.session is not None
+    except RuntimeError:
+        return False
+
+
+async def force_relogin_and_restart() -> None:
+    """Drop the PyMax 2 session and let Docker restart a clean QR flow."""
+    try:
+        if max_has_session():
+            await client.relogin(start=False)
+        else:
+            await client.close()
+            for suffix in ("", "-wal", "-shm"):
+                Path(f"cache/session-v2.db{suffix}").unlink(missing_ok=True)
+    except Exception:
+        logger.exception("Ошибка при сбросе MAX-сессии; удаляем локальную БД")
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"cache/session-v2.db{suffix}").unlink(missing_ok=True)
+    finally:
+        await asyncio.sleep(0.5)
+        # The container has restart: unless-stopped. A process restart also
+        # guarantees that no stale auth/polling task survives /relogin.
+        os._exit(0)
+
+
 @dp.message()
 async def handle_telegram_message(message: types.Message, bot: Bot) -> None:
     global CURRENT_COMMON_TG_CHAT
@@ -1520,7 +1562,7 @@ async def handle_telegram_message(message: types.Message, bot: Bot) -> None:
             return
 
         if cmd in ("/qr", "/login", "/auth"):
-            if client._token is not None:
+            if max_has_session():
                 await message.reply(
                     "ℹ️ Сессия MAX сейчас активна. Если хотите сбросить её и войти заново, отправьте <code>/relogin</code>.",
                     parse_mode="HTML",
@@ -1528,33 +1570,13 @@ async def handle_telegram_message(message: types.Message, bot: Bot) -> None:
             else:
                 client.qr_attempts = 0
                 await message.reply("🔄 Запрашиваю свежий QR-код для входа в MAX...", parse_mode="HTML")
-                if client._ws and not client._ws.closed:
-                    try:
-                        await client._ws.close()
-                    except Exception:
-                        pass
+                asyncio.create_task(force_relogin_and_restart())
             return
 
         if cmd in ("/relogin", "/reset_auth"):
             await message.reply("⚠️ Сбрасываю текущую сессию MAX и запрашиваю новый QR-код...", parse_mode="HTML")
-            client._token = None
             client.qr_attempts = 0
-            try:
-                from pymax.models import Auth
-                from sqlmodel import select
-                with client._database.get_session() as session:
-                    auth = session.exec(select(Auth)).first()
-                    if auth:
-                        auth.token = None
-                        session.add(auth)
-                        session.commit()
-            except Exception as e:
-                logger.warning("Ошибка сброса токена: %s", e)
-            if client._ws and not client._ws.closed:
-                try:
-                    await client._ws.close()
-                except Exception:
-                    pass
+            asyncio.create_task(force_relogin_and_restart())
             return
 
         if cmd == "/password":
