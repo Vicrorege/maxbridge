@@ -41,6 +41,61 @@ root_handler.setFormatter(
 root_logger.addHandler(root_handler)
 logger = logging.getLogger("maxbridge")
 
+# PyMax 2.5 may reject its own login response when a chat's last message
+# contains a newer inline-keyboard payload (for example a callback button
+# without PyMax's expected fields).  The bridge never needs keyboards, so
+# strip only attachments that fail PyMax's own Attachment schema and retry.
+import copy as _copy
+
+from pydantic import TypeAdapter as _TypeAdapter, ValidationError as _ValidationError
+from pymax.api import auth as _pymax_auth
+from pymax.api.auth import service as _pymax_auth_service
+from pymax.types.domain.message import Attachment as _PymaxAttachment
+
+_PYMAX_ATTACHMENT_ADAPTER = _TypeAdapter(_PymaxAttachment)
+
+
+def _sanitize_pymax_payload(value: Any) -> Any:
+    if isinstance(value, dict):
+        result: dict[Any, Any] = {}
+        for key, item in value.items():
+            if key == "attaches" and isinstance(item, list):
+                cleaned: list[Any] = []
+                for attachment in item:
+                    if not isinstance(attachment, dict):
+                        continue
+                    try:
+                        _PYMAX_ATTACHMENT_ADAPTER.validate_python(attachment)
+                    except _ValidationError as error:
+                        logger.warning(
+                            "Skipping unsupported MAX attachment _type=%r during login response parsing: %s",
+                            attachment.get("_type"),
+                            error.errors()[0].get("msg"),
+                        )
+                        continue
+                    cleaned.append(_sanitize_pymax_payload(attachment))
+                result[key] = cleaned
+            else:
+                result[key] = _sanitize_pymax_payload(item)
+        return result
+    if isinstance(value, list):
+        return [_sanitize_pymax_payload(item) for item in value]
+    return value
+
+
+_pymax_original_require_payload_model = _pymax_auth_service.require_payload_model
+
+
+def _pymax_robust_require_payload_model(response: Any, model: Any) -> Any:
+    try:
+        return _pymax_original_require_payload_model(response, model)
+    except _ValidationError:
+        payload = _sanitize_pymax_payload(_copy.deepcopy(response.payload))
+        return model.model_validate(payload)
+
+
+_pymax_auth_service.require_payload_model = _pymax_robust_require_payload_model
+
 MAX_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
